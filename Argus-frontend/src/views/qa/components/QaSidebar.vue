@@ -10,14 +10,14 @@ const props = defineProps<{
   historyLoading: boolean
   historyError: string
   sessions: QaSession[]
-  activeSessionId: string | null
+  activeSessionId: number | null
 }>()
 
 const emit = defineEmits<{
   'update:selectedGroupId': [val: number | null]
   'new-chat': []
-  'select-session': [id: string]
-  'delete-session': [id: string]
+  'select-session': [id: number]
+  'delete-session': [id: number]
 }>()
 
 const groupValue = computed({

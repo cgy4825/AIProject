@@ -6,7 +6,7 @@ import QaMessage from './QaMessage.vue'
 
 const props = defineProps<{
   messages: QaMessageType[]
-  sessionId: string
+  sessionId: number
   groupName: string
 }>()
 

@@ -173,6 +173,47 @@ export interface QaRecordPage {
   pageSize: number
 }
 
+/**
+ * QA 会话列表项
+ * 对应后端 QaSessionListItemVO
+ */
+export interface QaSessionListItem {
+  sessionId: number
+  title: string
+  groupId: number
+  status: string
+  lastMessageAt: string | null
+  messageCount: number
+}
+
+/**
+ * QA 会话消息
+ * 对应后端 QaMessageVO
+ */
+export interface QaMessageItem {
+  messageId: number
+  role: string
+  content: string
+  recordId: number | null
+  createdAt: string
+}
+
+/**
+ * QA 会话详情（含消息列表）
+ * 对应后端 QaSessionDetailVO
+ */
+export interface QaSessionDetail {
+  sessionId: number
+  title: string
+  groupId: number
+  status: string
+  lastMessageAt: string | null
+  messageCount: number
+  createdAt: string
+  updatedAt: string
+  messages: QaMessageItem[]
+}
+
 // ─────────────────────────────────────────────
 // API 函数
 // ─────────────────────────────────────────────
@@ -221,6 +262,62 @@ export async function deleteQaRecord(recordId: number): Promise<void> {
   }
 }
 
+// ─────────────────────────────────────────────
+// QA 会话 API（多轮会话持久化）
+// ─────────────────────────────────────────────
+
+/** 列出当前用户的 QA 会话，可按群组和状态过滤 */
+export async function listQaSessions(query: { groupId?: number; status?: string } = {}): Promise<QaSessionListItem[]> {
+  const { data } = await http.get<ApiResponse<QaSessionListItem[]>>('/qa/sessions', { params: query })
+  return data.data ?? []
+}
+
+/** 创建空会话（指定群组） */
+export async function createQaSession(groupId: number): Promise<QaSessionDetail> {
+  const { data } = await http.post<ApiResponse<QaSessionDetail>>('/qa/sessions', { groupId })
+  if (!data.success || data.data == null) {
+    throw new Error(data.message ?? '创建会话失败')
+  }
+  return data.data
+}
+
+/** 查询会话详情（含消息列表） */
+export async function getQaSession(sessionId: number): Promise<QaSessionDetail> {
+  const { data } = await http.get<ApiResponse<QaSessionDetail>>(`/qa/sessions/${sessionId}`)
+  return data.data
+}
+
+/** 重命名会话 */
+export async function renameQaSession(sessionId: number, title: string): Promise<QaSessionDetail> {
+  const { data } = await http.patch<ApiResponse<QaSessionDetail>>(`/qa/sessions/${sessionId}`, { title })
+  if (!data.success || data.data == null) {
+    throw new Error(data.message ?? '重命名会话失败')
+  }
+  return data.data
+}
+
+/** 软删除会话 */
+export async function deleteQaSession(sessionId: number): Promise<void> {
+  const { data } = await http.delete<ApiResponse<null>>(`/qa/sessions/${sessionId}`)
+  if (!data.success) {
+    throw new Error(data.message ?? '删除会话失败')
+  }
+}
+
+/** 在会话内提问（同步） */
+export async function askInSession(sessionId: number, question: string): Promise<AskQuestionResponse> {
+  const { data } = await http.post<AskQuestionResponse>(`/qa/sessions/${sessionId}/ask`, { question })
+  return {
+    answered: data.answered,
+    answer: data.answer ?? null,
+    reasonCode: data.reasonCode ?? null,
+    reasonMessage: data.reasonMessage ?? null,
+    citations: data.citations ?? [],
+    evidenceOverview: data.evidenceOverview ?? null,
+    recordId: data.recordId ?? null,
+  }
+}
+
 /**
  * 流式提问（SSE）
  *
@@ -242,8 +339,28 @@ export async function streamAskQuestion(
   accessToken: string,
   handlers: QaStreamHandlers,
 ): Promise<void> {
+  await streamQaSse('/qa/stream-ask', payload, accessToken, handlers)
+}
+
+/** 在会话内流式提问（SSE），复用同一套 SSE 事件解析。 */
+export async function streamAskInSession(
+  sessionId: number,
+  question: string,
+  accessToken: string,
+  handlers: QaStreamHandlers,
+): Promise<void> {
+  await streamQaSse(`/qa/sessions/${sessionId}/stream-ask`, { question }, accessToken, handlers)
+}
+
+/** 建立 SSE 连接并逐事件分发，是同步/会话两种流式提问的公共实现。 */
+async function streamQaSse(
+  url: string,
+  payload: unknown,
+  accessToken: string,
+  handlers: QaStreamHandlers,
+): Promise<void> {
   const baseUrl = (import.meta.env.VITE_API_BASE_URL ?? '/api').replace(/\/$/, '')
-  const response = await fetch(`${baseUrl}/qa/stream-ask`, {
+  const response = await fetch(`${baseUrl}${url}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

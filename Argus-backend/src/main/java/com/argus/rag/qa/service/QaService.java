@@ -10,12 +10,15 @@ import com.argus.rag.metrics.cost.LlmCostCalculator;
 import com.argus.rag.metrics.model.dto.LlmUsageRecordDTO;
 import com.argus.rag.qa.model.EvidenceLevel;
 import com.argus.rag.qa.model.dto.AskQuestionRequest;
+import com.argus.rag.qa.model.entity.QaSessionEntity;
+import com.argus.rag.qa.model.enums.QaMessageRole;
 import com.argus.rag.qa.model.vo.AskQuestionResponse;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.ai.document.Document;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 import reactor.core.publisher.Flux;
 
 import java.math.BigDecimal;
@@ -44,6 +47,8 @@ public class QaService {
     private final LlmUsageCollector llmUsageCollector;
     private final LlmCostCalculator llmCostCalculator;
     private final QaRecordPersistenceService qaRecordPersistenceService;
+    private final QaSessionService qaSessionService;
+    private final QaConversationService qaConversationService;
 
     /**
      * 构造函数。
@@ -60,13 +65,17 @@ public class QaService {
             CurrentUserService currentUserService,
             LlmUsageCollector llmUsageCollector,
             LlmCostCalculator llmCostCalculator,
-            QaRecordPersistenceService qaRecordPersistenceService) {
+            QaRecordPersistenceService qaRecordPersistenceService,
+            QaSessionService qaSessionService,
+            QaConversationService qaConversationService) {
         this.groupMembershipService = groupMembershipService;
         this.qaChatService = qaChatService;
         this.currentUserService = currentUserService;
         this.llmUsageCollector = llmUsageCollector;
         this.llmCostCalculator = llmCostCalculator;
         this.qaRecordPersistenceService = qaRecordPersistenceService;
+        this.qaSessionService = qaSessionService;
+        this.qaConversationService = qaConversationService;
     }
 
     /**
@@ -207,6 +216,128 @@ public class QaService {
                 rawContext.documents(),
                 rawContext.evidenceLevel(),
                 recordIdRef);
+    }
+
+    /**
+     * 在会话内提问（同步）。
+     * <p>
+     * 与 {@link #ask} 的差异：先校验会话归属，保存 user/assistant 消息并关联 record，
+     * 维护会话的 lastMessageAt / messageCount / 首条消息自动命名。
+     * </p>
+     */
+    public AskQuestionResponse askInSession(HttpServletRequest request, Long sessionId, String question) {
+        Long userId = currentUserService.getRequiredCurrentUser().userId();
+        QaSessionEntity session = qaSessionService.requireSessionOwner(userId, sessionId);
+        Long groupId = session.getGroupId();
+        groupMembershipService.requireGroupReadable(groupId);
+
+        qaConversationService.saveMessage(sessionId, QaMessageRole.USER, question, null);
+
+        QaChatService.AskResult result = qaChatService.askWithUsage(groupId, question);
+
+        Long recordId = saveQaRecord(
+                userId,
+                groupId,
+                question,
+                LlmEndpoint.QA_ASK,
+                result.response(),
+                result.evidenceLevel(),
+                result.usage(),
+                result.documents(),
+                true,
+                null
+        );
+        recordUsage(userId, groupId, LlmEndpoint.QA_ASK, result.usage(), true, null);
+
+        qaConversationService.saveMessage(sessionId, QaMessageRole.ASSISTANT, buildAssistantContent(result.response()), recordId);
+        qaSessionService.recordMessageActivity(userId, sessionId, question);
+
+        return result.response().withRecordId(recordId);
+    }
+
+    /**
+     * 在会话内提问（流式）。
+     * <p>
+     * 流结束后在 doOnComplete/doOnError 里持久化 assistant 消息并维护会话活动，
+     * 与 {@link #askStream} 保持相同的 SSE 事件结构。
+     * </p>
+     */
+    public QaChatService.StreamContext askStreamInSession(HttpServletRequest request, Long sessionId, String question) {
+        Long userId = currentUserService.getRequiredCurrentUser().userId();
+        QaSessionEntity session = qaSessionService.requireSessionOwner(userId, sessionId);
+        Long groupId = session.getGroupId();
+        groupMembershipService.requireGroupReadable(groupId);
+
+        qaConversationService.saveMessage(sessionId, QaMessageRole.USER, question, null);
+
+        AtomicReference<QaChatService.UsageInfo> usageRef = new AtomicReference<>(
+                new QaChatService.UsageInfo(0, 0, 0, false, 0L));
+        QaChatService.StreamContext rawContext = qaChatService.askStream(groupId, question, usage -> {
+            usageRef.set(usage);
+            recordUsage(userId, groupId, LlmEndpoint.QA_STREAM_ASK, usage, true, null);
+        });
+        StringBuilder answerBuilder = new StringBuilder();
+        AtomicReference<Long> recordIdRef = new AtomicReference<>();
+        Flux<String> persistedTokenStream = rawContext.tokenStream()
+                .doOnNext(answerBuilder::append)
+                .doOnComplete(() -> {
+                    AskQuestionResponse response = AskQuestionResponse.answered(answerBuilder.toString(), List.of());
+                    Long recordId = saveQaRecord(
+                            userId,
+                            groupId,
+                            question,
+                            LlmEndpoint.QA_STREAM_ASK,
+                            response,
+                            rawContext.evidenceLevel(),
+                            usageRef.get(),
+                            rawContext.documents(),
+                            true,
+                            null
+                    );
+                    recordIdRef.set(recordId);
+                    qaConversationService.saveMessage(sessionId, QaMessageRole.ASSISTANT, answerBuilder.toString(), recordId);
+                    qaSessionService.recordMessageActivity(userId, sessionId, question);
+                })
+                .doOnError(error -> {
+                    boolean insufficientEvidence = error instanceof BusinessException
+                            && error.getMessage() != null
+                            && error.getMessage().startsWith(INSUFFICIENT_EVIDENCE_CODE);
+                    String message = error.getMessage() != null ? error.getMessage() : error.getClass().getSimpleName();
+                    AskQuestionResponse response = insufficientEvidence
+                            ? AskQuestionResponse.unanswered(INSUFFICIENT_EVIDENCE_CODE, message, List.of())
+                            : AskQuestionResponse.unanswered(SYSTEM_ERROR_CODE, message, List.of());
+                    Long recordId = saveQaRecord(
+                            userId,
+                            groupId,
+                            question,
+                            LlmEndpoint.QA_STREAM_ASK,
+                            response,
+                            insufficientEvidence ? EvidenceLevel.NONE : rawContext.evidenceLevel(),
+                            usageRef.get(),
+                            rawContext.documents(),
+                            insufficientEvidence,
+                            insufficientEvidence ? null : message
+                    );
+                    recordIdRef.set(recordId);
+                    qaConversationService.saveMessage(sessionId, QaMessageRole.ASSISTANT, buildAssistantContent(response), recordId);
+                    qaSessionService.recordMessageActivity(userId, sessionId, question);
+                });
+        return new QaChatService.StreamContext(
+                persistedTokenStream,
+                rawContext.documents(),
+                rawContext.evidenceLevel(),
+                recordIdRef);
+    }
+
+    /** 从响应中提取展示用的 assistant 消息内容，优先回答正文，拒答时取原因描述。 */
+    private String buildAssistantContent(AskQuestionResponse response) {
+        if (StringUtils.hasText(response.answer())) {
+            return response.answer();
+        }
+        if (StringUtils.hasText(response.reasonMessage())) {
+            return response.reasonMessage();
+        }
+        return "";
     }
 
     private void recordUsage(Long userId, Long groupId, String endpoint,

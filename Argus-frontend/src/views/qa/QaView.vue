@@ -4,15 +4,16 @@ import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { fetchGroups } from '@/api/group'
 import {
-  deleteQaRecord,
-  getQaRecord,
-  listQaRecords,
-  streamAskQuestion,
+  createQaSession,
+  deleteQaSession,
+  getQaSession,
+  listQaSessions,
+  streamAskInSession,
   type CitationItem,
   type EvidenceOverview,
-  type QaRecordCitation,
-  type QaRecordDetail,
-  type QaRecordListItem,
+  type QaMessageItem,
+  type QaSessionDetail,
+  type QaSessionListItem,
 } from '@/api/qa'
 import { extractApiError } from '@/api/http'
 import type { DocumentItem } from '@/api/document'
@@ -29,7 +30,7 @@ const {
   sessions,
   activeSession,
   activeSessionId,
-  createSession,
+  addSession,
   selectSession,
   deleteSession,
   appendMessage,
@@ -68,8 +69,6 @@ async function loadGroups() {
 
 watch(selectedGroupId, (v) => {
   appStore.setCurrentGroupId(v)
-  // If active session is bound to a different group, leave it intact — user may be reviewing history.
-  // When the user asks a new question, we'll rebind if needed.
   loadHistoryForSelectedGroup()
 })
 
@@ -78,10 +77,6 @@ const asking = ref(false)
 const historyLoading = ref(false)
 const historyError = ref('')
 let historyRequestSeq = 0
-
-function recordSessionId(recordId: number): string {
-  return `qa-record-${recordId}`
-}
 
 function timestampOf(value: string): number {
   const time = Date.parse(value)
@@ -93,81 +88,55 @@ function groupNameOf(groupId: number | null): string {
   return appStore.visibleGroups.find((group) => group.groupId === groupId)?.groupName ?? selectedGroupName.value
 }
 
-function mapCitation(citation: QaRecordCitation): CitationItem {
+function buildSessionFromListItem(item: QaSessionListItem): QaSession {
+  const time = item.lastMessageAt ? timestampOf(item.lastMessageAt) : Date.now()
   return {
-    documentId: citation.documentId,
-    chunkId: citation.chunkId,
-    chunkIndex: citation.chunkIndex,
-    fileName: citation.fileName,
-    score: citation.score ?? 0,
-    snippet: citation.snippet,
-  }
-}
-
-function buildHistorySession(record: QaRecordListItem): QaSession {
-  const createdAt = timestampOf(record.createdAt)
-  return {
-    id: recordSessionId(record.id),
-    title: record.question,
-    groupId: record.groupId,
-    groupName: groupNameOf(record.groupId),
-    recordId: record.id,
+    id: item.sessionId,
+    title: item.title,
+    groupId: item.groupId,
+    groupName: groupNameOf(item.groupId),
+    messages: [],
+    createdAt: time,
+    updatedAt: time,
     hydrated: false,
-    createdAt,
-    updatedAt: createdAt,
-    messages: [
-      {
-        id: `qa-record-${record.id}-question`,
-        role: 'user',
-        content: record.question,
-        createdAt,
-      },
-      {
-        id: `qa-record-${record.id}-answer`,
-        role: 'assistant',
-        content: record.answerPreview || record.reasonCode || '',
-        createdAt,
-        pending: false,
-        answered: record.answered,
-        reasonCode: record.reasonCode,
-        reasonMessage: null,
-        citations: [],
-        evidenceOverview: null,
-        recordId: record.id,
-      },
-    ],
   }
 }
 
-function applyRecordDetail(session: QaSession, detail: QaRecordDetail) {
-  const createdAt = timestampOf(detail.createdAt)
-  session.title = detail.question
-  session.groupId = detail.groupId
-  session.groupName = groupNameOf(detail.groupId)
-  session.createdAt = createdAt
-  session.updatedAt = createdAt
-  session.hydrated = true
-  session.messages = [
-    {
-      id: `qa-record-${detail.id}-question`,
-      role: 'user',
-      content: detail.question,
-      createdAt,
-    },
-    {
-      id: `qa-record-${detail.id}-answer`,
-      role: 'assistant',
-      content: detail.answered ? detail.answer ?? '' : detail.reasonMessage ?? '',
-      createdAt,
-      pending: false,
-      answered: detail.answered,
-      reasonCode: detail.reasonCode,
-      reasonMessage: detail.reasonMessage,
-      citations: detail.citations.map(mapCitation),
-      evidenceOverview: detail.evidenceOverview ?? null,
-      recordId: detail.id,
-    },
-  ]
+function buildSessionFromDetail(detail: QaSessionDetail): QaSession {
+  const time = detail.lastMessageAt ? timestampOf(detail.lastMessageAt) : Date.now()
+  return {
+    id: detail.sessionId,
+    title: detail.title,
+    groupId: detail.groupId,
+    groupName: groupNameOf(detail.groupId),
+    messages: detail.messages.map(buildMessageFromItem),
+    createdAt: timestampOf(detail.createdAt),
+    updatedAt: time,
+    hydrated: true,
+  }
+}
+
+function buildMessageFromItem(item: QaMessageItem): QaMessage {
+  const isUser = item.role === 'USER'
+  return {
+    id: `qa-msg-${item.messageId}`,
+    role: isUser ? 'user' : 'assistant',
+    content: item.content,
+    createdAt: timestampOf(item.createdAt),
+    recordId: item.recordId,
+  }
+}
+
+async function hydrateSession(sessionId: number) {
+  try {
+    const detail = await getQaSession(sessionId)
+    const session = sessions.value.find((s) => s.id === sessionId)
+    if (!session) return
+    session.messages = detail.messages.map(buildMessageFromItem)
+    session.hydrated = true
+  } catch (err) {
+    historyError.value = extractApiError(err, '加载会话详情失败')
+  }
 }
 
 async function loadHistoryForSelectedGroup() {
@@ -180,19 +149,14 @@ async function loadHistoryForSelectedGroup() {
   historyLoading.value = true
   historyError.value = ''
   try {
-    const page = await listQaRecords({
-      groupId: selectedGroupId.value,
-      page: 1,
-      pageSize: 20,
-    })
+    const items = await listQaSessions({ groupId: selectedGroupId.value })
     if (requestSeq !== historyRequestSeq) return
-    sessions.value = page.items.map(buildHistorySession)
+    sessions.value = items.map(buildSessionFromListItem)
     activeSessionId.value = sessions.value[0]?.id ?? null
-    if (activeSessionId.value) {
-      await hydrateHistorySession(activeSessionId.value)
+    if (activeSessionId.value !== null) {
+      await hydrateSession(activeSessionId.value)
     }
   } catch (err) {
-    if (requestSeq !== historyRequestSeq) return
     historyError.value = extractApiError(err, '加载历史会话失败')
   } finally {
     if (requestSeq === historyRequestSeq) {
@@ -201,24 +165,14 @@ async function loadHistoryForSelectedGroup() {
   }
 }
 
-async function hydrateHistorySession(sessionId: string) {
-  const session = sessions.value.find((item) => item.id === sessionId)
-  if (!session?.recordId || session.hydrated) return
-  try {
-    const detail = await getQaRecord(session.recordId)
-    applyRecordDetail(session, detail)
-  } catch (err) {
-    historyError.value = extractApiError(err, '加载历史详情失败')
-  }
-}
-
-function ensureSessionForAsk(): string {
+async function ensureSessionForAsk(): Promise<number> {
   if (activeSession.value && activeSession.value.groupId === selectedGroupId.value) {
     return activeSession.value.id
   }
-  // If active session is for a different group OR no active session, create a new one
-  const s = createSession(selectedGroupId.value, selectedGroupName.value)
-  return s.id
+  const detail = await createQaSession(selectedGroupId.value!)
+  const session = buildSessionFromDetail(detail)
+  addSession(session)
+  return session.id
 }
 
 async function handleAsk(text: string) {
@@ -228,19 +182,23 @@ async function handleAsk(text: string) {
     return
   }
 
-  const sessionId = ensureSessionForAsk()
+  let sessionId: number
+  try {
+    sessionId = await ensureSessionForAsk()
+  } catch (err) {
+    historyError.value = extractApiError(err, '创建会话失败')
+    return
+  }
+
   const now = Date.now()
 
-  // Push user message
-  const userMsg: QaMessage = {
+  appendMessage(sessionId, {
     id: uid(),
     role: 'user',
     content: text,
     createdAt: now,
-  }
-  appendMessage(sessionId, userMsg)
+  })
 
-  // Push pending assistant message
   const assistantId = uid()
   appendMessage(sessionId, {
     id: assistantId,
@@ -256,57 +214,49 @@ async function handleAsk(text: string) {
   try {
     let streamedContent = ''
 
-    await streamAskQuestion(
-      {
-        groupId: selectedGroupId.value,
-        question: text,
+    await streamAskInSession(sessionId, text, authStore.accessToken!, {
+      onToken(token: string) {
+        streamedContent += token
+        updateMessage(sessionId, assistantId, {
+          content: streamedContent,
+          pending: true,
+        })
       },
-      authStore.accessToken!,
-      {
-        onToken(token: string) {
-          streamedContent += token
-          updateMessage(sessionId, assistantId, {
-            content: streamedContent,
-            pending: true,
-          })
-        },
-        onCitations(citations: CitationItem[]) {
-          citationsReceived = true
-          updateMessage(sessionId, assistantId, {
-            content: streamedContent,
-            pending: false,
-            answered: citations.length > 0 || streamedContent.length > 0,
-            reasonCode: null,
-            reasonMessage: null,
-            citations,
-          })
-        },
-        onEvidenceOverview(overview: EvidenceOverview | null) {
-          updateMessage(sessionId, assistantId, {
-            evidenceOverview: overview,
-          })
-        },
-        onError(message: string) {
-          updateMessage(sessionId, assistantId, {
-            content: streamedContent,
-            pending: false,
-            answered: false,
-            reasonCode: 'STREAM_ERROR',
-            reasonMessage: message,
-            citations: [],
-            evidenceOverview: null,
-          })
-        },
-        onRecord(id: number) {
-          recordId = id
-          updateMessage(sessionId, assistantId, {
-            recordId: id,
-          })
-        },
+      onCitations(citations: CitationItem[]) {
+        citationsReceived = true
+        updateMessage(sessionId, assistantId, {
+          content: streamedContent,
+          pending: false,
+          answered: citations.length > 0 || streamedContent.length > 0,
+          reasonCode: null,
+          reasonMessage: null,
+          citations,
+        })
       },
-    )
+      onEvidenceOverview(overview: EvidenceOverview | null) {
+        updateMessage(sessionId, assistantId, {
+          evidenceOverview: overview,
+        })
+      },
+      onError(message: string) {
+        updateMessage(sessionId, assistantId, {
+          content: streamedContent,
+          pending: false,
+          answered: false,
+          reasonCode: 'STREAM_ERROR',
+          reasonMessage: message,
+          citations: [],
+          evidenceOverview: null,
+        })
+      },
+      onRecord(id: number) {
+        recordId = id
+        updateMessage(sessionId, assistantId, {
+          recordId: id,
+        })
+      },
+    })
 
-    // 流正常结束但 onCitations 未被调用时的兜底（避免覆盖已设置的 citations）
     if (!citationsReceived) {
       updateMessage(sessionId, assistantId, {
         content: streamedContent,
@@ -334,26 +284,30 @@ async function handleAsk(text: string) {
   }
 }
 
-function handleNewChat() {
-  createSession(selectedGroupId.value, selectedGroupName.value)
-}
-
-function handleSelectSession(sessionId: string) {
-  selectSession(sessionId)
-  hydrateHistorySession(sessionId)
-}
-
-async function handleDeleteSession(sessionId: string) {
-  const session = sessions.value.find((item) => item.id === sessionId)
-  if (!session) return
-  historyError.value = ''
+async function handleNewChat() {
+  if (selectedGroupId.value === null) return
   try {
-    if (session.recordId) {
-      await deleteQaRecord(session.recordId)
-    }
+    const detail = await createQaSession(selectedGroupId.value)
+    addSession(buildSessionFromDetail(detail))
+  } catch (err) {
+    historyError.value = extractApiError(err, '新建会话失败')
+  }
+}
+
+function handleSelectSession(sessionId: number) {
+  selectSession(sessionId)
+  const session = sessions.value.find((s) => s.id === sessionId)
+  if (session && !session.hydrated) {
+    hydrateSession(sessionId)
+  }
+}
+
+async function handleDeleteSession(sessionId: number) {
+  try {
+    await deleteQaSession(sessionId)
     deleteSession(sessionId)
   } catch (err) {
-    historyError.value = extractApiError(err, '删除历史会话失败')
+    historyError.value = extractApiError(err, '删除会话失败')
   }
 }
 

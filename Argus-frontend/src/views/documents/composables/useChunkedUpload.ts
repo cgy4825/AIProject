@@ -5,7 +5,9 @@ import {
   completeDocumentUpload,
 } from '@/api/document'
 
-const CHUNK_SIZE = 4 * 1024 * 1024 // 4MB per chunk
+// MinIO composeObject（S3 multipart upload）要求非最后一个分片必须 >= 5MB，
+// 分片大小不能低于 5MB，否则合并会报 "size must be greater than 5242880"
+const CHUNK_SIZE = 5 * 1024 * 1024 // 5MB per chunk
 
 export function useChunkedUpload() {
   const isUploading = ref(false)
