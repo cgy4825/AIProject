@@ -1,5 +1,9 @@
 package com.argus.rag.qa.rag;
 
+import com.alibaba.cloud.ai.document.DocumentWithScore;
+import com.alibaba.cloud.ai.model.RerankModel;
+import com.alibaba.cloud.ai.model.RerankRequest;
+import com.alibaba.cloud.ai.model.RerankResponse;
 import com.argus.rag.common.exception.BusinessException;
 import com.argus.rag.ingestion.mapper.DocumentChunkMapper;
 import com.argus.rag.ingestion.model.entity.DocumentChunkEntity;
@@ -9,6 +13,7 @@ import com.argus.rag.qa.model.QueryPlanStrategy;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.argus.rag.qa.model.EvidenceLevel;
 import com.argus.rag.qa.model.QueryPlanResult;
+import com.argus.rag.qa.service.HydeService;
 import com.argus.rag.qa.service.QueryPlanningService;
 import com.argus.rag.engine.elasticsearch.ElasticsearchChunkIndexService;
 import com.argus.rag.engine.pgvector.PgVectorRetrievalAdapter;
@@ -54,12 +59,14 @@ public class HybridChunkRetrievalService {
     private static final int CHANNEL_TOP_K = 50;
 
     /**
-     * RRF 融合算法的 k 参数。
+     * RRF 融合算法 k 参数的默认值。
      * k=0 使排名靠前的切片获得更大权重，配合归一化产出有意义的 0~1 评分
      */
-    private static final int RRF_K = 0;
+    private static final int DEFAULT_RRF_K = 0;
     /** 全局遍历时最大拉取的文档数量，防范上下文超长 */
     private static final int MAX_GLOBAL_DOCUMENTS = 50;
+    /** 重排序阶段的候选数量（取 RRF 排序后的前 N 个做精排） */
+    private static final int RERANK_CANDIDATE_SIZE = 20;
 
     /** 向量检索适配器 */
     private final PgVectorRetrievalAdapter vectorRetrievalAdapter;
@@ -73,9 +80,15 @@ public class HybridChunkRetrievalService {
     private final DocumentMapper documentMapper;
     /** 邻居窗口大小 */
     private final int neighborWindow;
+    /** RRF 融合 k 参数（可配置，用于评测不同 k 值的检索效果） */
+    private final int rrfK;
+    /** 重排序模型（Reranker），对 RRF 排序后的候选做精排，可为 null（未配置时跳过重排） */
+    private final RerankModel rerankModel;
+    /** HyDE 服务，生成假设文档优化向量检索，可为 null（未配置时跳过） */
+    private final HydeService hydeService;
 
     /**
-     * 主构造函数（Spring 注入），使用默认邻居窗口。
+     * 主构造函数（Spring 注入），使用默认邻居窗口和默认 RRF k。
      */
     @Autowired
     public HybridChunkRetrievalService(
@@ -83,12 +96,14 @@ public class HybridChunkRetrievalService {
             ElasticsearchChunkIndexService elasticsearchChunkIndexService,
             DocumentChunkMapper documentChunkMapper,
             QueryPlanningService queryPlanningService,
-            DocumentMapper documentMapper) {
-        this(vectorRetrievalAdapter, elasticsearchChunkIndexService, documentChunkMapper, queryPlanningService, documentMapper, DEFAULT_NEIGHBOR_WINDOW);
+            DocumentMapper documentMapper,
+            RerankModel rerankModel,
+            HydeService hydeService) {
+        this(vectorRetrievalAdapter, elasticsearchChunkIndexService, documentChunkMapper, queryPlanningService, documentMapper, rerankModel, hydeService, DEFAULT_NEIGHBOR_WINDOW, DEFAULT_RRF_K);
     }
 
     /**
-     * 构造函数，支持自定义邻居窗口大小。
+     * 构造函数，支持自定义邻居窗口大小（RRF k 使用默认值）。
      */
     public HybridChunkRetrievalService(
             PgVectorRetrievalAdapter vectorRetrievalAdapter,
@@ -96,13 +111,34 @@ public class HybridChunkRetrievalService {
             DocumentChunkMapper documentChunkMapper,
             QueryPlanningService queryPlanningService,
             DocumentMapper documentMapper,
+            RerankModel rerankModel,
+            HydeService hydeService,
             int neighborWindow) {
+        this(vectorRetrievalAdapter, elasticsearchChunkIndexService, documentChunkMapper, queryPlanningService, documentMapper, rerankModel, hydeService, neighborWindow, DEFAULT_RRF_K);
+    }
+
+    /**
+     * 构造函数，支持自定义邻居窗口大小和 RRF k 参数（评测用）。
+     */
+    public HybridChunkRetrievalService(
+            PgVectorRetrievalAdapter vectorRetrievalAdapter,
+            ElasticsearchChunkIndexService elasticsearchChunkIndexService,
+            DocumentChunkMapper documentChunkMapper,
+            QueryPlanningService queryPlanningService,
+            DocumentMapper documentMapper,
+            RerankModel rerankModel,
+            HydeService hydeService,
+            int neighborWindow,
+            int rrfK) {
         this.vectorRetrievalAdapter = vectorRetrievalAdapter;
         this.elasticsearchChunkIndexService = elasticsearchChunkIndexService;
         this.documentChunkMapper = documentChunkMapper;
         this.queryPlanningService = queryPlanningService;
         this.documentMapper = documentMapper;
+        this.rerankModel = rerankModel;
+        this.hydeService = hydeService;
         this.neighborWindow = Math.max(0, neighborWindow);
+        this.rrfK = Math.max(0, rrfK);
     }
 
     /**
@@ -136,6 +172,19 @@ public class HybridChunkRetrievalService {
         Map<Long, RetrievalCandidate> candidates = new LinkedHashMap<>();
 
         /*
+        HyDE（假设文档嵌入）：用 LLM 生成的假设答案（陈述句）做一次向量检索，
+        缩小疑问句与陈述句的语义 gap。假设答案只用于向量检索（语义匹配），
+        关键词检索仍用原问题（精确词匹配，避免假设答案引入的额外词污染）。
+        假设答案生成失败时回退原问题，不会重复检索。
+         */
+        if (hydeService != null) {
+            String hypotheticalAnswer = hydeService.generateHypotheticalAnswer(normalizedQuestion);
+            if (!hypotheticalAnswer.equals(normalizedQuestion)) {
+                mergeVectorHits(candidates, validGroupId, hypotheticalAnswer);
+            }
+        }
+
+        /*
         遍历查询规划生成的每条检索语句，对每条语句都执行两路检索：
             向量检索（pgvector）
             关键词检索（Elasticsearch）
@@ -162,10 +211,12 @@ public class HybridChunkRetrievalService {
                         .comparingDouble(RetrievalCandidate::rankingScore).reversed()
                         .thenComparing(RetrievalCandidate::chunkId))
                 .toList();
+        // 重排序阶段：用 Reranker 对 RRF 排序后的候选做精排（双塔 → 交叉编码器，提升精度）
+        List<RetrievalCandidate> rerankedCandidates = rerankCandidates(normalizedQuestion, sortedCandidates);
         boolean preferDocumentCoverage = shouldPreferDocumentCoverage(normalizedQuestion);
         String coverageMode = preferDocumentCoverage ? "DOCUMENT_COVERAGE" : "RELEVANCE_ONLY";
         List<RetrievalCandidate> rankedCandidates = selectRankedCandidates(
-                sortedCandidates,
+                rerankedCandidates,
                 validTopK,
                 preferDocumentCoverage);
         //把选出的候选切片聚类成簇（同一文档中连续的切片合并为一个簇）
@@ -277,6 +328,56 @@ public class HybridChunkRetrievalService {
     }
 
     /**
+     * 重排序阶段：用 Reranker 对 RRF 排序后的候选做精排。
+     * <p>
+     * 双塔模型（向量/关键词检索）把 query 和 document 分开编码，捕捉不到细粒度交互；
+     * Reranker（交叉编码器）把 query 和 document 拼在一起算相关性，精度更高。
+     * 因此先取 RRF 排序后的前 {@value #RERANK_CANDIDATE_SIZE} 个候选做精排，再按精排分数重排。
+     * Reranker 未配置或调用失败时，回退 RRF 排序结果，保证检索不中断。
+     * </p>
+     */
+    private List<RetrievalCandidate> rerankCandidates(String question, List<RetrievalCandidate> sortedCandidates) {
+        if (rerankModel == null || sortedCandidates.size() <= RERANK_CANDIDATE_SIZE) {
+            return sortedCandidates;
+        }
+        try {
+            List<RetrievalCandidate> candidatesToRerank = sortedCandidates.stream()
+                    .limit(RERANK_CANDIDATE_SIZE)
+                    .toList();
+            List<Document> documents = candidatesToRerank.stream()
+                    .map(candidate -> Document.builder()
+                            .id(String.valueOf(candidate.chunkId()))
+                            .text(candidate.chunkText())
+                            .metadata(Map.of("chunkId", candidate.chunkId()))
+                            .build())
+                    .toList();
+            RerankResponse response = rerankModel.call(new RerankRequest(question, documents));
+            Map<Long, Double> rerankScores = new LinkedHashMap<>();
+            for (DocumentWithScore result : response.getResults()) {
+                Document output = result.getOutput();
+                Object chunkIdValue = output.getMetadata().get("chunkId");
+                Long chunkId = chunkIdValue instanceof Number number ? number.longValue() : null;
+                if (chunkId != null && result.getScore() != null) {
+                    rerankScores.put(chunkId, result.getScore());
+                }
+            }
+            if (rerankScores.isEmpty()) {
+                return sortedCandidates;
+            }
+            return sortedCandidates.stream()
+                    .sorted(Comparator
+                            .comparingDouble((RetrievalCandidate c) -> rerankScores.getOrDefault(c.chunkId(), -1.0))
+                            .reversed()
+                            .thenComparing(RetrievalCandidate::chunkId))
+                    .toList();
+        } catch (Exception exception) {
+            log.warn("重排序失败，回退 RRF 排序结果: question='{}', reason={}",
+                    question, exception.getMessage());
+            return sortedCandidates;
+        }
+    }
+
+    /**
      * 选择最终进入上下文的候选切片。
      * <p>
      * 普通问答按相关性取前 topK；当用户要求“每个文档/所有文档”时，先给不同文档各保留一个最高分切片，
@@ -339,7 +440,7 @@ public class HybridChunkRetrievalService {
         for (int index = 0; index < vectorHits.size(); index++) {
             PgVectorRetrievalAdapter.VectorHit hit = vectorHits.get(index);
             RetrievalCandidate candidate = candidates.computeIfAbsent(hit.chunkId(), ignored -> RetrievalCandidate.fromVectorHit(hit));
-            candidate.mergeVectorHit(hit, index + 1);
+            candidate.mergeVectorHit(hit, index + 1, rrfK);
         }
     }
 
@@ -351,7 +452,7 @@ public class HybridChunkRetrievalService {
 
             ElasticsearchChunkIndexService.KeywordHit hit = keywordHits.get(index);
             RetrievalCandidate candidate = candidates.computeIfAbsent(hit.chunkId(), ignored -> RetrievalCandidate.fromKeywordHit(hit));
-            candidate.mergeKeywordHit(hit, index + 1);
+            candidate.mergeKeywordHit(hit, index + 1, rrfK);
         }
     }
 
@@ -593,6 +694,8 @@ public class HybridChunkRetrievalService {
         private final Long chunkId;
         /** 切片在文档中的序号 */
         private final Integer chunkIndex;
+        /** 切片文本内容（用于重排序阶段的 query-document 精排） */
+        private final String chunkText;
         /** 向量检索评分（取多次命中的最大值） */
         private double vectorScore;
         /** 关键词检索评分（取多次命中的最大值） */
@@ -604,34 +707,35 @@ public class HybridChunkRetrievalService {
         /** 是否在关键词检索中命中 */
         private boolean keywordMatched;
 
-        private RetrievalCandidate(Long documentId, Long chunkId, Integer chunkIndex) {
+        private RetrievalCandidate(Long documentId, Long chunkId, Integer chunkIndex, String chunkText) {
             this.documentId = documentId;
             this.chunkId = chunkId;
             this.chunkIndex = chunkIndex;
+            this.chunkText = chunkText;
         }
 
         /** 从向量检索命中结果创建候选项 */
         static RetrievalCandidate fromVectorHit(PgVectorRetrievalAdapter.VectorHit hit) {
-            return new RetrievalCandidate(hit.documentId(), hit.chunkId(), hit.chunkIndex());
+            return new RetrievalCandidate(hit.documentId(), hit.chunkId(), hit.chunkIndex(), hit.chunkText());
         }
 
         /** 从关键词检索命中结果创建候选项 */
         static RetrievalCandidate fromKeywordHit(ElasticsearchChunkIndexService.KeywordHit hit) {
-            return new RetrievalCandidate(hit.documentId(), hit.chunkId(), hit.chunkIndex());
+            return new RetrievalCandidate(hit.documentId(), hit.chunkId(), hit.chunkIndex(), hit.chunkText());
         }
 
         /** 合并向量检索命中：更新评分并累加 RRF 分数 */
-        void mergeVectorHit(PgVectorRetrievalAdapter.VectorHit hit, int rank) {
+        void mergeVectorHit(PgVectorRetrievalAdapter.VectorHit hit, int rank, int rrfK) {
             this.vectorMatched = true;
             this.vectorScore = Math.max(this.vectorScore, hit.score());
-            this.rankingScore += reciprocalRank(rank);
+            this.rankingScore += reciprocalRank(rank, rrfK);
         }
 
         /** 合并关键词检索命中：更新评分并累加 RRF 分数 */
-        void mergeKeywordHit(ElasticsearchChunkIndexService.KeywordHit hit, int rank) {
+        void mergeKeywordHit(ElasticsearchChunkIndexService.KeywordHit hit, int rank, int rrfK) {
             this.keywordMatched = true;
             this.keywordScore = Math.max(this.keywordScore, hit.normalizedScore());
-            this.rankingScore += reciprocalRank(rank);
+            this.rankingScore += reciprocalRank(rank, rrfK);
         }
 
         Long documentId() {
@@ -644,6 +748,10 @@ public class HybridChunkRetrievalService {
 
         Integer chunkIndex() {
             return chunkIndex;
+        }
+
+        String chunkText() {
+            return chunkText;
         }
 
         double vectorScore() {
@@ -667,8 +775,8 @@ public class HybridChunkRetrievalService {
         }
 
         /** 计算 RRF 倒数排名分数：1 / (k + rank) */
-        private double reciprocalRank(int rank) {
-            return 1D / (RRF_K + Math.max(rank, 1));
+        private double reciprocalRank(int rank, int rrfK) {
+            return 1D / (rrfK + Math.max(rank, 1));
         }
     }
 

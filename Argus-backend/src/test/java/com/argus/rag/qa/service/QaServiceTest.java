@@ -45,6 +45,10 @@ class QaServiceTest {
     private LlmCostCalculator llmCostCalculator;
     @Mock
     private QaRecordPersistenceService qaRecordPersistenceService;
+    @Mock
+    private QaSessionService qaSessionService;
+    @Mock
+    private QaConversationService qaConversationService;
 
     @Test
     @DisplayName("同步问答应持久化记录并返回 recordId")
@@ -55,7 +59,9 @@ class QaServiceTest {
                 currentUserService,
                 llmUsageCollector,
                 llmCostCalculator,
-                qaRecordPersistenceService
+                qaRecordPersistenceService,
+                qaSessionService,
+                qaConversationService
         );
         AskQuestionRequest request = new AskQuestionRequest();
         request.setGroupId(1L);
@@ -104,7 +110,9 @@ class QaServiceTest {
                 currentUserService,
                 llmUsageCollector,
                 llmCostCalculator,
-                qaRecordPersistenceService
+                qaRecordPersistenceService,
+                qaSessionService,
+                qaConversationService
         );
         AskQuestionRequest request = new AskQuestionRequest();
         request.setGroupId(1L);

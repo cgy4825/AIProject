@@ -1,5 +1,6 @@
 package com.argus.rag.qa.rag;
 
+import com.alibaba.cloud.ai.model.RerankModel;
 import com.argus.rag.document.mapper.DocumentMapper;
 import com.argus.rag.document.model.entity.DocumentEntity;
 import com.argus.rag.engine.elasticsearch.ElasticsearchChunkIndexService;
@@ -7,6 +8,7 @@ import com.argus.rag.engine.pgvector.PgVectorRetrievalAdapter;
 import com.argus.rag.ingestion.mapper.DocumentChunkMapper;
 import com.argus.rag.qa.model.QueryPlanResult;
 import com.argus.rag.qa.model.QueryPlanStrategy;
+import com.argus.rag.qa.service.HydeService;
 import com.argus.rag.qa.service.QueryPlanningService;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import org.junit.jupiter.api.DisplayName;
@@ -56,6 +58,12 @@ class HybridRetrievalEvaluationTest {
     @Autowired
     private DocumentMapper documentMapper;
 
+    @Autowired
+    private RerankModel rerankModel;
+
+    @Autowired
+    private HydeService hydeService;
+
     /** 评测用例：问题 + 期望命中的文档文件名。 */
     private record EvalCase(String question, String expectedFile) {
     }
@@ -93,11 +101,11 @@ class HybridRetrievalEvaluationTest {
 
         double vectorMrr = evaluateVector(groupId, docIdByFile);
         double keywordMrr = evaluateKeyword(groupId, docIdByFile);
-        double hybridK0Mrr = evaluateHybrid(groupId, docIdByFile, 0, mockPlanning);
-        double hybridK10Mrr = evaluateHybrid(groupId, docIdByFile, 10, mockPlanning);
-        double hybridK60Mrr = evaluateHybrid(groupId, docIdByFile, 60, mockPlanning);
+        double hybridK60Mrr = evaluateHybrid(groupId, docIdByFile, 60, mockPlanning, null, null);
+        double hybridK60RerankMrr = evaluateHybrid(groupId, docIdByFile, 60, mockPlanning, rerankModel, null);
+        double hybridK60RerankHydeMrr = evaluateHybrid(groupId, docIdByFile, 60, mockPlanning, rerankModel, hydeService);
 
-        printReport(vectorMrr, keywordMrr, hybridK0Mrr, hybridK10Mrr, hybridK60Mrr);
+        printReport(vectorMrr, keywordMrr, hybridK60Mrr, hybridK60RerankMrr, hybridK60RerankHydeMrr);
     }
 
     /** 解析评测目标群组 ID（取"毕业管理规定.txt"所属群组）。 */
@@ -159,13 +167,15 @@ class HybridRetrievalEvaluationTest {
         return valid == 0 ? 0 : sum / valid;
     }
 
-    private double evaluateHybrid(Long groupId, Map<String, Long> docIdByFile, int rrfK, QueryPlanningService mockPlanning) {
+    private double evaluateHybrid(Long groupId, Map<String, Long> docIdByFile, int rrfK, QueryPlanningService mockPlanning, RerankModel rerankModel, HydeService hydeService) {
         HybridChunkRetrievalService service = new HybridChunkRetrievalService(
                 vectorRetrievalAdapter,
                 elasticsearchChunkIndexService,
                 documentChunkMapper,
                 mockPlanning,
                 documentMapper,
+                rerankModel,
+                hydeService,
                 1,
                 rrfK
         );
@@ -199,7 +209,7 @@ class HybridRetrievalEvaluationTest {
         return 0;
     }
 
-    private void printReport(double vectorMrr, double keywordMrr, double hybridK0, double hybridK10, double hybridK60) {
+    private void printReport(double vectorMrr, double keywordMrr, double hybridK60, double hybridK60Rerank, double hybridK60RerankHyde) {
         String separator = "==================================================";
         System.out.println();
         System.out.println(separator);
@@ -212,14 +222,14 @@ class HybridRetrievalEvaluationTest {
         System.out.println(separator);
         System.out.printf("%-24s %.4f%n", "纯向量检索", vectorMrr);
         System.out.printf("%-24s %.4f%n", "纯关键词检索", keywordMrr);
-        System.out.printf("%-24s %.4f%n", "混合检索 (k=0)", hybridK0);
-        System.out.printf("%-24s %.4f%n", "混合检索 (k=10)", hybridK10);
         System.out.printf("%-24s %.4f%n", "混合检索 (k=60)", hybridK60);
+        System.out.printf("%-24s %.4f%n", "混合+Reranking", hybridK60Rerank);
+        System.out.printf("%-24s %.4f%n", "混合+Reranking+HyDE", hybridK60RerankHyde);
         System.out.println(separator);
-        double bestHybrid = Math.max(hybridK0, Math.max(hybridK10, hybridK60));
-        String bestK = hybridK0 >= hybridK10 && hybridK0 >= hybridK60 ? "0"
-                : hybridK10 >= hybridK60 ? "10" : "60";
-        System.out.printf("最优混合检索: k=%s (MRR=%.4f)%n", bestK, bestHybrid);
+        System.out.printf("Reranking 提升: %.4f -> %.4f (+%.2f%%)%n",
+                hybridK60, hybridK60Rerank, (hybridK60Rerank - hybridK60) / hybridK60 * 100);
+        System.out.printf("HyDE 提升: %.4f -> %.4f (+%.2f%%)%n",
+                hybridK60Rerank, hybridK60RerankHyde, (hybridK60RerankHyde - hybridK60Rerank) / hybridK60Rerank * 100);
         System.out.println(separator);
     }
 }

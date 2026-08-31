@@ -53,6 +53,8 @@ class HybridChunkRetrievalServiceTest {
                 documentChunkMapper,
                 queryPlanningService,
                 documentMapper,
+                null,
+                null,
                 0
         );
 
@@ -134,6 +136,8 @@ class HybridChunkRetrievalServiceTest {
                 documentChunkMapper,
                 queryPlanningService,
                 documentMapper,
+                null,
+                null,
                 0
         );
 
