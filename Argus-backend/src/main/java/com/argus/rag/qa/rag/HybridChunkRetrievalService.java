@@ -5,6 +5,7 @@ import com.alibaba.cloud.ai.model.RerankModel;
 import com.alibaba.cloud.ai.model.RerankRequest;
 import com.alibaba.cloud.ai.model.RerankResponse;
 import com.argus.rag.common.exception.BusinessException;
+import com.argus.rag.metrics.MetricNames;
 import com.argus.rag.ingestion.mapper.DocumentChunkMapper;
 import com.argus.rag.ingestion.model.entity.DocumentChunkEntity;
 import com.argus.rag.document.mapper.DocumentMapper;
@@ -17,6 +18,9 @@ import com.argus.rag.qa.service.HydeService;
 import com.argus.rag.qa.service.QueryPlanningService;
 import com.argus.rag.engine.elasticsearch.ElasticsearchChunkIndexService;
 import com.argus.rag.engine.pgvector.PgVectorRetrievalAdapter;
+import io.micrometer.core.instrument.DistributionSummary;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;
@@ -86,6 +90,8 @@ public class HybridChunkRetrievalService {
     private final RerankModel rerankModel;
     /** HyDE 服务，生成假设文档优化向量检索，可为 null（未配置时跳过） */
     private final HydeService hydeService;
+    /** 指标注册表，用于埋点检索耗时、候选数、证据等级等运行时指标 */
+    private final MeterRegistry meterRegistry;
 
     /**
      * 主构造函数（Spring 注入），使用默认邻居窗口和默认 RRF k。
@@ -98,8 +104,9 @@ public class HybridChunkRetrievalService {
             QueryPlanningService queryPlanningService,
             DocumentMapper documentMapper,
             RerankModel rerankModel,
-            HydeService hydeService) {
-        this(vectorRetrievalAdapter, elasticsearchChunkIndexService, documentChunkMapper, queryPlanningService, documentMapper, rerankModel, hydeService, DEFAULT_NEIGHBOR_WINDOW, DEFAULT_RRF_K);
+            HydeService hydeService,
+            MeterRegistry meterRegistry) {
+        this(vectorRetrievalAdapter, elasticsearchChunkIndexService, documentChunkMapper, queryPlanningService, documentMapper, rerankModel, hydeService, meterRegistry, DEFAULT_NEIGHBOR_WINDOW, DEFAULT_RRF_K);
     }
 
     /**
@@ -113,8 +120,9 @@ public class HybridChunkRetrievalService {
             DocumentMapper documentMapper,
             RerankModel rerankModel,
             HydeService hydeService,
+            MeterRegistry meterRegistry,
             int neighborWindow) {
-        this(vectorRetrievalAdapter, elasticsearchChunkIndexService, documentChunkMapper, queryPlanningService, documentMapper, rerankModel, hydeService, neighborWindow, DEFAULT_RRF_K);
+        this(vectorRetrievalAdapter, elasticsearchChunkIndexService, documentChunkMapper, queryPlanningService, documentMapper, rerankModel, hydeService, meterRegistry, neighborWindow, DEFAULT_RRF_K);
     }
 
     /**
@@ -128,6 +136,7 @@ public class HybridChunkRetrievalService {
             DocumentMapper documentMapper,
             RerankModel rerankModel,
             HydeService hydeService,
+            MeterRegistry meterRegistry,
             int neighborWindow,
             int rrfK) {
         this.vectorRetrievalAdapter = vectorRetrievalAdapter;
@@ -137,6 +146,7 @@ public class HybridChunkRetrievalService {
         this.documentMapper = documentMapper;
         this.rerankModel = rerankModel;
         this.hydeService = hydeService;
+        this.meterRegistry = meterRegistry;
         this.neighborWindow = Math.max(0, neighborWindow);
         this.rrfK = Math.max(0, rrfK);
     }
@@ -154,6 +164,7 @@ public class HybridChunkRetrievalService {
      */
     public RetrievedEvidenceBundle retrieve(Long groupId, String question, int topK) {
         long startNano = System.nanoTime();//记录开始时间（纳秒精度），用于最后计算耗时
+        Timer.Sample sample = Timer.start(meterRegistry);
         Long validGroupId = requirePositiveGroupId(groupId);
         String normalizedQuestion = requireQuestion(question);
         int validTopK = topK > 0 ? topK : 5;
@@ -166,6 +177,8 @@ public class HybridChunkRetrievalService {
 
         if (queryPlan.strategy() == QueryPlanStrategy.GLOBAL) {
             log.info("执行全局遍历检索: groupId={}", validGroupId);
+            sample.stop(Timer.builder(MetricNames.RETRIEVAL_DURATION).register(meterRegistry));
+            meterRegistry.counter(MetricNames.RETRIEVAL_EVIDENCE, "evidence_level", "GLOBAL").increment();
             return retrieveGlobal(validGroupId, normalizedQuestion);
         }
 
@@ -199,10 +212,16 @@ public class HybridChunkRetrievalService {
         long keywordHitCount = candidates.values().stream().filter(c -> c.keywordMatched).count();
         log.info("双路检索完成: groupId={}, candidateCount={}, vectorHits={}, keywordHits={}",
                 validGroupId, candidates.size(), vectorHitCount, keywordHitCount);
+        DistributionSummary.builder(MetricNames.RETRIEVAL_CANDIDATES)
+                .tag("channel", "vector").register(meterRegistry).record(vectorHitCount);
+        DistributionSummary.builder(MetricNames.RETRIEVAL_CANDIDATES)
+                .tag("channel", "keyword").register(meterRegistry).record(keywordHitCount);
 
         if (candidates.isEmpty()) {
             long elapsedMs = (System.nanoTime() - startNano) / 1_000_000;
             log.info("混合检索结果为空: groupId={}, elapsedMs={}", validGroupId, elapsedMs);
+            sample.stop(Timer.builder(MetricNames.RETRIEVAL_DURATION).register(meterRegistry));
+            meterRegistry.counter(MetricNames.RETRIEVAL_EVIDENCE, "evidence_level", "NONE").increment();
             return RetrievedEvidenceBundle.empty();
         }
 
@@ -245,12 +264,16 @@ public class HybridChunkRetrievalService {
         if (documents.isEmpty()) {
             long elapsedMs = (System.nanoTime() - startNano) / 1_000_000;
             log.info("混合检索证据组装为空: groupId={}, elapsedMs={}", validGroupId, elapsedMs);
+            sample.stop(Timer.builder(MetricNames.RETRIEVAL_DURATION).register(meterRegistry));
+            meterRegistry.counter(MetricNames.RETRIEVAL_EVIDENCE, "evidence_level", "NONE").increment();
             return RetrievedEvidenceBundle.empty();
         }
         EvidenceLevel evidenceLevel = evaluateEvidenceLevel(documents);
         long elapsedMs = (System.nanoTime() - startNano) / 1_000_000;
         log.info("混合检索完成: groupId={}, evidenceCount={}, evidenceLevel={}, elapsedMs={}",
                 validGroupId, documents.size(), evidenceLevel, elapsedMs);
+        sample.stop(Timer.builder(MetricNames.RETRIEVAL_DURATION).register(meterRegistry));
+        meterRegistry.counter(MetricNames.RETRIEVAL_EVIDENCE, "evidence_level", evidenceLevel.name()).increment();
         return new RetrievedEvidenceBundle(documents, evidenceLevel, buildEvidenceGuidance(evidenceLevel));
     }
 

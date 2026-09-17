@@ -2,6 +2,7 @@ package com.argus.rag.qa.rag;
 
 import com.alibaba.cloud.ai.model.RerankModel;
 import com.argus.rag.document.mapper.DocumentMapper;
+import io.micrometer.core.instrument.MeterRegistry;
 import com.argus.rag.document.model.entity.DocumentEntity;
 import com.argus.rag.engine.elasticsearch.ElasticsearchChunkIndexService;
 import com.argus.rag.engine.pgvector.PgVectorRetrievalAdapter;
@@ -63,6 +64,9 @@ class HybridRetrievalEvaluationTest {
 
     @Autowired
     private HydeService hydeService;
+
+    @Autowired
+    private MeterRegistry meterRegistry;
 
     /** 评测用例：问题 + 期望命中的文档文件名。 */
     private record EvalCase(String question, String expectedFile) {
@@ -176,6 +180,7 @@ class HybridRetrievalEvaluationTest {
                 documentMapper,
                 rerankModel,
                 hydeService,
+                meterRegistry,
                 1,
                 rrfK
         );

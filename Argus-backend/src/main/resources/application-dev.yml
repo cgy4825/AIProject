@@ -14,6 +14,13 @@ spring:
     password: ${DB_PASSWORD:your-db-password}
     driver-class-name: org.postgresql.Driver
 
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      timeout: 3s
+
   # ──────────────────────────────────────────────
   # Spring AI Alibaba — DashScope 原生配置
   # ──────────────────────────────────────────────
@@ -102,3 +109,12 @@ ingestion:
   vector:
     # 控制业务侧每次调用 VectorStore.add 的 chunk 数量，降低单次 Ollama embedding 请求压力。
     add-batch-size: 9
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  endpoint:
+    prometheus:
+      enabled: true

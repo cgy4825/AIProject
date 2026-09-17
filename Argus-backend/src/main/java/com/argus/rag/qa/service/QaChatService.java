@@ -9,8 +9,11 @@ import com.argus.rag.qa.support.CitationAssembler;
 import com.argus.rag.qa.support.EvidenceOverviewAssembler;
 import com.argus.rag.qa.support.QaAnswerParser;
 import com.argus.rag.common.exception.BusinessException;
+import com.argus.rag.metrics.MetricNames;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
@@ -26,6 +29,7 @@ import reactor.core.publisher.Flux;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -102,6 +106,7 @@ public class QaChatService {
         private final CitationAssembler citationAssembler;
         private final EvidenceOverviewAssembler evidenceOverviewAssembler;
         private final ObjectMapper objectMapper;
+        private final MeterRegistry meterRegistry;
 
         /**
          * 用量信息。
@@ -146,7 +151,8 @@ public class QaChatService {
                         QaAnswerParser answerParser,
                         CitationAssembler citationAssembler,
                         EvidenceOverviewAssembler evidenceOverviewAssembler,
-                        ObjectMapper objectMapper) {
+                        ObjectMapper objectMapper,
+                        MeterRegistry meterRegistry) {
                 this.qaChatClient = qaChatClient;
                 this.qaUserPromptTemplate = qaUserPromptTemplate;
                 this.documentRetriever = documentRetriever;
@@ -154,6 +160,7 @@ public class QaChatService {
                 this.citationAssembler = citationAssembler;
                 this.evidenceOverviewAssembler = evidenceOverviewAssembler;
                 this.objectMapper = objectMapper;
+                this.meterRegistry = meterRegistry;
         }
 
         /**
@@ -201,6 +208,9 @@ public class QaChatService {
                 }
                 LlmCallResult result = getStructuredAnswer(groupId, question, evidenceBundle);
                 long latencyMs = System.currentTimeMillis() - startMs;
+                Timer.builder(MetricNames.LLM_DURATION).tag("endpoint", "qa").register(meterRegistry)
+                                .record(latencyMs, TimeUnit.MILLISECONDS);
+                recordLlmTokens("qa", result.usage);
                 if (result.output() == null) {
                         log.warn("问答结构化输出失败: groupId={}, evidenceCount={}", groupId, documents.size());
                         return new AskResult(
@@ -235,6 +245,14 @@ public class QaChatService {
                                                 result.usage.totalTokens(), result.usage.estimated(), latencyMs),
                                 evidenceBundle.evidenceLevel(),
                                 documents);
+        }
+
+        /** 记录 LLM token 消耗指标（按 prompt/completion 分类）。 */
+        private void recordLlmTokens(String endpoint, UsageInfo usage) {
+                meterRegistry.counter(MetricNames.LLM_TOKENS, "endpoint", endpoint, "type", "prompt")
+                                .increment(usage.promptTokens() == null ? 0 : usage.promptTokens());
+                meterRegistry.counter(MetricNames.LLM_TOKENS, "endpoint", endpoint, "type", "completion")
+                                .increment(usage.completionTokens() == null ? 0 : usage.completionTokens());
         }
 
         /**
@@ -445,6 +463,9 @@ public class QaChatService {
                                         if (onUsageReady != null) {
                                                 onUsageReady.accept(usage);
                                         }
+                                        Timer.builder(MetricNames.LLM_DURATION).tag("endpoint", "qa").register(meterRegistry)
+                                                        .record(usage.latencyMs(), TimeUnit.MILLISECONDS);
+                                        recordLlmTokens("qa", usage);
                                 })
                                 .doOnError(error -> log.error("流式问答异常: groupId={}", groupId, error));
 

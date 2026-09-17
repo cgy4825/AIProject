@@ -10,6 +10,10 @@ import com.argus.rag.ingestion.model.entity.DocumentChunkEntity;
 import com.argus.rag.ingestion.service.DocumentIngestionProcessor;
 import com.argus.rag.ingestion.vector.VectorIngestionService;
 import com.argus.rag.engine.elasticsearch.ElasticsearchChunkIndexService;
+import com.argus.rag.metrics.MetricNames;
+import io.micrometer.core.instrument.DistributionSummary;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.LoggerFactory;
 import org.springframework.retry.annotation.Backoff;
@@ -55,6 +59,8 @@ public class DocumentIngestionAsyncService {
     private final VectorIngestionService vectorIngestionService;
     /** Elasticsearch chunk 索引服务 */
     private final ElasticsearchChunkIndexService elasticsearchChunkIndexService;
+    /** 指标注册表，用于埋点 ETL 耗时、分块数等运行时指标 */
+    private final MeterRegistry meterRegistry;
 
     /**
      * 构造异步 ETL 服务，注入所有依赖。
@@ -70,13 +76,15 @@ public class DocumentIngestionAsyncService {
             DocumentIngestionProcessor documentIngestionProcessor,
             DocumentChunkMapper documentChunkMapper,
             VectorIngestionService vectorIngestionService,
-            ElasticsearchChunkIndexService elasticsearchChunkIndexService
+            ElasticsearchChunkIndexService elasticsearchChunkIndexService,
+            MeterRegistry meterRegistry
     ) {
         this.documentMapper = documentMapper;
         this.documentIngestionProcessor = documentIngestionProcessor;
         this.documentChunkMapper = documentChunkMapper;
         this.vectorIngestionService = vectorIngestionService;
         this.elasticsearchChunkIndexService = elasticsearchChunkIndexService;
+        this.meterRegistry = meterRegistry;
     }
 
     /**
@@ -123,12 +131,17 @@ public class DocumentIngestionAsyncService {
     )
     @Transactional
     public void ingestDocument(Long documentId, Long groupId) {
+        Timer.Sample sample = Timer.start(meterRegistry);
         DocumentEntity document = requireDocument(documentId, groupId);
         log.info("开始异步执行文档ETL: documentId={}, groupId={}", documentId, groupId);
         cleanupProcessingArtifacts(documentId);
         documentIngestionProcessor.process(documentId, groupId);
-        syncSearchIndex(document);
+        int chunkCount = syncSearchIndex(document);
         markDocumentStatus(documentId, groupId, DocumentStatus.READY.name(), null, LocalDateTime.now());
+        sample.stop(Timer.builder(MetricNames.ETL_DURATION)
+                .tag("status", "success")
+                .register(meterRegistry));
+        DistributionSummary.builder(MetricNames.ETL_CHUNKS).register(meterRegistry).record(chunkCount);
         log.info("异步文档ETL完成: documentId={}, groupId={}, status={}", documentId, groupId, DocumentStatus.READY.name());
     }
 
@@ -145,6 +158,7 @@ public class DocumentIngestionAsyncService {
     @Recover
     @Transactional
     public void recover(RuntimeException exception, Long documentId, Long groupId) {
+        Timer.Sample sample = Timer.start(meterRegistry);
         log.error("异步文档ETL最终失败: documentId={}, groupId={}, reason={}", documentId, groupId, exception.getMessage(), exception);
         cleanupProcessingArtifacts(documentId);
         markDocumentStatus(
@@ -154,6 +168,9 @@ public class DocumentIngestionAsyncService {
                 truncateFailureReason(exception.getMessage()),
                 LocalDateTime.now()
         );
+        sample.stop(Timer.builder(MetricNames.ETL_DURATION)
+                .tag("status", "failed")
+                .register(meterRegistry));
     }
 
     /**
@@ -204,11 +221,12 @@ public class DocumentIngestionAsyncService {
      *
      * @param document 文档实体
      */
-    private void syncSearchIndex(DocumentEntity document) {
+    private int syncSearchIndex(DocumentEntity document) {
         log.info("开始同步ES搜索索引: documentId={}, fileName={}", document.getId(), document.getFileName());
         List<DocumentChunkEntity> chunks = documentChunkMapper.selectByDocumentId(document.getId());
         elasticsearchChunkIndexService.indexReadyChunks(document.getFileName(), chunks);
         log.info("ES搜索索引同步完成: documentId={}, indexedChunks={}", document.getId(), chunks.size());
+        return chunks.size();
     }
 
     /**

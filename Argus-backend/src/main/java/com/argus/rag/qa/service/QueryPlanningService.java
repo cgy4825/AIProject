@@ -1,14 +1,18 @@
 package com.argus.rag.qa.service;
 
 import com.argus.rag.common.exception.BusinessException;
+import com.argus.rag.metrics.MetricNames;
 import com.argus.rag.qa.model.QueryPlanResult;
 import com.argus.rag.qa.model.QueryPlanStrategy;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.ai.chat.prompt.PromptTemplate;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -37,6 +41,7 @@ public class QueryPlanningService {
     private final ChatClient queryPlanningChatClient;
     //提示词模板，内容就是那个 user.st 文件
     private final PromptTemplate queryPlanningUserPromptTemplate;
+    private final MeterRegistry meterRegistry;
 
     /**
      * 构造函数。
@@ -46,36 +51,45 @@ public class QueryPlanningService {
      */
     public QueryPlanningService(
             @Qualifier("queryPlanningChatClient") ChatClient queryPlanningChatClient,
-            @Qualifier("queryPlanningUserPromptTemplate") PromptTemplate queryPlanningUserPromptTemplate
+            @Qualifier("queryPlanningUserPromptTemplate") PromptTemplate queryPlanningUserPromptTemplate,
+            MeterRegistry meterRegistry
     ) {
         this.queryPlanningChatClient = queryPlanningChatClient;
         this.queryPlanningUserPromptTemplate = queryPlanningUserPromptTemplate;
+        this.meterRegistry = meterRegistry;
     }
 
     /**
      * 对用户问题执行查询规划。
      * <p>
-     * 调用大模型分析问题并返回检索策略和检索语句，
+     * 调用大模型分析问题并返回检索策略和检索语句，结果缓存在 Redis（相同问题复用，跳过 LLM 调用），
      * 失败时回退为 DIRECT 策略。
      * </p>
      *
      * @param question 用户原始问题
      * @return 查询规划结果
      */
+    @Cacheable(cacheNames = "queryPlan", key = "#question")
     public QueryPlanResult plan(String question) {
         String normalizedQuestion = requireQuestion(question);
+        Timer.Sample sample = Timer.start(meterRegistry);
         try {
-
             Prompt planPrompt = queryPlanningUserPromptTemplate.create(Map.of("question", normalizedQuestion));
-
             QueryPlanResult rawResult = queryPlanningChatClient.prompt(planPrompt)
-//                    .user(user -> user.text(renderUserPrompt(normalizedQuestion)))
                     .call()
-                    .entity(QueryPlanResult.class);//把大模型返回的 JSON 字符串自动反序列化成 QueryPlanResult 对象
+                    .entity(QueryPlanResult.class);
+            sample.stop(Timer.builder(MetricNames.LLM_DURATION)
+                    .tag("endpoint", "query_planning")
+                    .register(meterRegistry));
             QueryPlanResult validatedPlan = validatePlan(rawResult, normalizedQuestion);
+            meterRegistry.counter(MetricNames.QUERY_PLAN_STRATEGY,
+                    "strategy", validatedPlan.strategy().name()).increment();
             log.info("查询规划完成: strategy={}, queries={}", validatedPlan.strategy(), validatedPlan.queries());
             return validatedPlan;
         } catch (RuntimeException exception) {
+            sample.stop(Timer.builder(MetricNames.LLM_DURATION)
+                    .tag("endpoint", "query_planning")
+                    .register(meterRegistry));
             log.warn("查询规划失败，回退为直接检索: question={}", normalizedQuestion, exception);
             return QueryPlanResult.fallback(normalizedQuestion);
         }
